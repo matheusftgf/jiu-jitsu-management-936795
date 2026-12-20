@@ -1,3 +1,4 @@
+
 import { getUser, verifyRequestOrigin } from '@netlify/identity'
 import { asc, desc, eq, gte, inArray } from 'drizzle-orm'
 import { z } from 'zod'
@@ -31,6 +32,7 @@ const contact = {
   birthDate: day,
   active,
 }
+
 const actionInput = z.discriminatedUnion('action', [
   z.object({
     action: z.literal('addStudent'),
@@ -96,19 +98,29 @@ export async function academyApi(request: Request) {
     } catch {
       return response({ error: 'Origem da solicitação não autorizada.' }, 403)
     }
+
     if (!request.headers.get('content-type')?.startsWith('application/json'))
       return response({ error: 'Envie dados em JSON.' }, 415)
   }
 
   try {
     const user = await getUser()
+
     if (!user)
       return response({ error: 'Entre na sua conta para continuar.' }, 401)
-    const authorized = user.roles?.includes('admin')
-      ? 'admin'
-      : user.roles?.includes('professor')
-        ? 'professor'
-        : null
+
+    const adminEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase()
+    const userEmail = user.email?.trim().toLowerCase()
+
+    const authorized =
+      !!adminEmail && !!userEmail && userEmail === adminEmail
+        ? 'admin'
+        : user.roles?.includes('admin')
+          ? 'admin'
+          : user.roles?.includes('professor')
+            ? 'professor'
+            : null
+
     if (!authorized)
       return response(
         {
@@ -117,10 +129,12 @@ export async function academyApi(request: Request) {
         },
         403,
       )
+
     const now = today()
 
     if (request.method === 'GET') {
       const db = getDb()
+
       const [roster, classesHeld, checkedIn, graduationHistory, ledger] =
         await Promise.all([
           db.select().from(students).orderBy(asc(students.name)),
@@ -148,12 +162,15 @@ export async function academyApi(request: Request) {
                 .orderBy(desc(entries.dueOn), desc(entries.updatedAt))
             : Promise.resolve(undefined),
         ])
+
       const bySession = new Map<string, string[]>()
+
       for (const row of checkedIn) {
         const list = bySession.get(row.sessionId) ?? []
         list.push(row.studentId)
         bySession.set(row.sessionId, list)
       }
+
       const payload: AcademyData = {
         profile: {
           name: user.name || user.email?.split('@')[0] || 'Equipe MD',
@@ -238,27 +255,36 @@ export async function academyApi(request: Request) {
             }
           : {}),
       }
+
       return response(payload)
     }
 
     const raw = await request.text()
+
     if (raw.length > 60_000)
       return response({ error: 'Solicitação muito grande.' }, 413)
+
     let json: unknown
+
     try {
       json = JSON.parse(raw)
     } catch {
       return response({ error: 'Dados inválidos.' }, 400)
     }
+
     const result = actionInput.safeParse(json)
+
     if (!result.success)
       return response({ error: 'Revise os campos antes de salvar.' }, 422)
+
     const { data } = result
+
     if (data.action === 'entry' && authorized !== 'admin')
       return response(
         { error: 'O financeiro é exclusivo da administração.' },
         403,
       )
+
     const db = getDb()
 
     switch (data.action) {
@@ -273,41 +299,49 @@ export async function academyApi(request: Request) {
           degree,
           gradedOn,
         } = data
+
         if (
           birthDate > now ||
           (gradedOn && (gradedOn > now || gradedOn < birthDate))
         )
           throw new InputError('Revise as datas de nascimento e graduação.')
-        await db
-          .insert(students)
-          .values({
-            name,
-            email,
-            phone,
-            birthDate,
-            active,
-            belt,
-            degree,
-            gradedOn,
-          })
+
+        await db.insert(students).values({
+          name,
+          email,
+          phone,
+          birthDate,
+          active,
+          belt,
+          degree,
+          gradedOn,
+        })
         break
       }
+
       case 'editStudent': {
         const { id, name, email, phone, birthDate, active } = data
+
         if (birthDate > now)
           throw new InputError('A data de nascimento não pode estar no futuro.')
+
         const changed = await db
           .update(students)
           .set({ name, email, phone, birthDate, active })
           .where(eq(students.id, id))
           .returning({ id: students.id })
-        if (!changed.length) throw new InputError('Aluno não encontrado.', 404)
+
+        if (!changed.length)
+          throw new InputError('Aluno não encontrado.', 404)
         break
       }
+
       case 'attendance': {
         if (data.day > now || data.day < shiftDay(now, -119))
           throw new InputError('Selecione uma data nos últimos 120 dias.')
+
         const ids = [...new Set(data.studentIds)]
+
         await db.transaction(async (transaction) => {
           const [session] = await transaction
             .insert(sessions)
@@ -321,32 +355,38 @@ export async function academyApi(request: Request) {
               set: { updatedBy: user.id },
             })
             .returning({ id: sessions.id })
+
           if (!session)
             throw new InputError('Não foi possível registrar essa aula.')
+
           if (ids.length) {
             const roster = await transaction
               .select({ id: students.id, active: students.active })
               .from(students)
               .where(inArray(students.id, ids))
+
             const previous = await transaction
               .select({ id: attendance.studentId })
               .from(attendance)
               .where(eq(attendance.sessionId, session.id))
+
             const previousIds = new Set(previous.map((record) => record.id))
+
             if (
               roster.length !== ids.length ||
               roster.some(
                 (student) => !student.active && !previousIds.has(student.id),
               )
-            ) {
+            )
               throw new InputError(
                 'A chamada só aceita alunos ativos ou já registrados nesta aula.',
               )
-            }
           }
+
           await transaction
             .delete(attendance)
             .where(eq(attendance.sessionId, session.id))
+
           if (ids.length)
             await transaction
               .insert(attendance)
@@ -356,17 +396,21 @@ export async function academyApi(request: Request) {
         })
         break
       }
+
       case 'promotion': {
         if (data.day > now)
           throw new InputError('A data da graduação não pode estar no futuro.')
+
         await db.transaction(async (transaction) => {
           const [student] = await transaction
             .select()
             .from(students)
             .where(eq(students.id, data.studentId))
             .for('update')
+
           if (!student?.active)
             throw new InputError('Selecione um aluno ativo.')
+
           if (
             data.day < student.birthDate ||
             (student.gradedOn && data.day < student.gradedOn)
@@ -374,6 +418,7 @@ export async function academyApi(request: Request) {
             throw new InputError(
               'A data é anterior à graduação atual ou ao nascimento.',
             )
+
           const issue = gradeIssue(
             data.belt,
             data.degree,
@@ -381,28 +426,29 @@ export async function academyApi(request: Request) {
             data.day,
             data.champion,
           )
+
           if (issue) throw new InputError(issue)
+
           if (
             belts.indexOf(data.belt) <
               belts.findIndex((item) => item === student.belt) ||
             (data.belt === student.belt && data.degree <= student.degree)
-          ) {
+          )
             throw new InputError(
               'A nova graduação deve avançar a faixa ou o grau.',
             )
-          }
-          await transaction
-            .insert(promotions)
-            .values({
-              studentId: student.id,
-              previousBelt: student.belt,
-              previousDegree: student.degree,
-              belt: data.belt,
-              degree: data.degree,
-              day: data.day,
-              notes: data.notes,
-              recordedBy: user.id,
-            })
+
+          await transaction.insert(promotions).values({
+            studentId: student.id,
+            previousBelt: student.belt,
+            previousDegree: student.degree,
+            belt: data.belt,
+            degree: data.degree,
+            day: data.day,
+            notes: data.notes,
+            recordedBy: user.id,
+          })
+
           await transaction
             .update(students)
             .set({ belt: data.belt, degree: data.degree, gradedOn: data.day })
@@ -410,6 +456,7 @@ export async function academyApi(request: Request) {
         })
         break
       }
+
       case 'entry': {
         const {
           id,
@@ -422,8 +469,10 @@ export async function academyApi(request: Request) {
           settledOn,
           status,
         } = data
+
         if (status === 'settled' && (!settledOn || settledOn > now))
           throw new InputError('Informe uma data de baixa válida.')
+
         if (
           studentId &&
           !(
@@ -434,6 +483,7 @@ export async function academyApi(request: Request) {
           ).length
         )
           throw new InputError('Aluno não encontrado.', 404)
+
         const values = {
           studentId,
           description,
@@ -446,6 +496,7 @@ export async function academyApi(request: Request) {
           updatedBy: user.id,
           updatedAt: new Date(),
         }
+
         if (id) {
           if (
             !(
@@ -463,14 +514,17 @@ export async function academyApi(request: Request) {
         break
       }
     }
+
     return response({ ok: true })
   } catch (error) {
     if (error instanceof InputError)
       return response({ error: error.message }, error.status)
+
     console.error(
       'Academy request failed',
       error instanceof Error ? error.name : 'Unknown error',
     )
+
     return response(
       {
         error:
